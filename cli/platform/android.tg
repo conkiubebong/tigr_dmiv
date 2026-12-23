@@ -9,12 +9,12 @@ def _open(path: usize, flags: i32, mode: u32) -> i32:
 
 
 @extern("C", dll="libc.so", name="lseek64")
-def _seek(fd: i32, offset: int, origin: i32) -> int:
+def _seek(fd: i32, offset: i64, origin: i32) -> i64:
     pass
 
 
 @extern("C", dll="libc.so", name="pread64")
-def _pread(fd: i32, buffer: usize, count: usize, offset: int) -> isize:
+def _pread(fd: i32, buffer: usize, count: usize, offset: i64) -> isize:
     pass
 
 
@@ -66,7 +66,7 @@ def _remove_path(path: int) -> i32:
 
 
 def _pread_at(fd: i32, buffer: usize, count: usize, offset: int) -> isize:
-    return _pread(fd, buffer, count, offset)
+    return _pread(fd, buffer, count, i64(offset))
 
 
 def _write_at(fd: i32, buffer: usize, count: usize) -> isize:
@@ -78,7 +78,7 @@ def _error_address() -> usize:
 
 
 def _seek_offset(fd: i32, offset: int, origin: i32) -> int:
-    return _seek(fd, offset, origin)
+    return int(_seek(fd, i64(offset), origin))
 
 
 def _close_fd(fd: i32) -> i32:
@@ -134,7 +134,7 @@ def _copy_published_file(temporary: int, target: int, buffer: int) -> None:
     if source < i32(0):
         raise ValueError("could not open staged media output")
     try:
-        size: int = _seek(source, 0, i32(2))
+        size: int = int(_seek(source, i64(0), i32(2)))
         if size < 0:
             raise ValueError("staged media output is not seekable")
         _copy_published_data(source, size, target, buffer)
