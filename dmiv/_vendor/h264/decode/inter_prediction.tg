@@ -11,6 +11,7 @@
 
 import mem
 from dmiv._vendor.h264.decode.state import H264Decoder
+from dmiv._vendor.h264.decode.sync import H264Sync
 
 _VECTOR_AND_REF_MASK: int = (1 << 37) - 1
 _ZERO_VECTOR_REF0: int = 1 << 32
@@ -201,47 +202,24 @@ def mc_copy(src: int, sb: int, ss: int, out: int, w: int, h: int):
 
 def mc_filt_h(src: int, sb: int, ss: int, out: int, w: int, h: int):
     """Horizontal half-sample values b (6-tap, rounded and clipped)."""
-    mcf_h_put(src, sb, ss, out, 0, w, w, h)
+    mem.sixtap_h_u8_rect(out, w, src + sb, ss, w, h)
 
 def mc_filt_v(src: int, sb: int, ss: int, out: int, w: int, h: int):
     """Vertical half-sample values h."""
-    s2 = 2 * ss
-    s3 = 3 * ss
-    y = 0
-    while y < h:
-        p = sb + y * ss
-        o = y * w
-        x = 0
-        while x < w:
-            q = p + x
-            v = (mem.read_u8(src + (q - s2)) + mem.read_u8(src + (q + s3)) - 5 * (mem.read_u8(src + (q - ss)) + mem.read_u8(src + (q + s2))) + 20 * (mem.read_u8(src + q) + mem.read_u8(src + (q + ss))) + 16) >> 5
-            if v < 0:
-                v = 0
-            elif v > 255:
-                v = 255
-            mem.write_u8(out + (o + x), v)
-            x = x + 1
-        y = y + 1
+    mem.sixtap_v_u8_rect(out, w, src + sb, ss, w, h)
 
 def mc_filt_hv(src: int, sb: int, ss: int, mid: list[int], out: int, w: int, h: int):
     """Centre half-sample values j: unrounded horizontal sums for rows
     -2 .. h+2, then the vertical 6-tap filter on them, (x + 512) >> 10."""
-    mcf_hv_put(src, sb, ss, mid, out, 0, w, w, h)
+    mem.sixtap_hv_u8_rect(out, w, src + sb, ss, w, h)
 
 def mc_put(dst: int, db: int, ds: int, a: int, w: int, h: int):
     for y in range(h):
         mem.copy(dst + db + y * ds, a + y * w, w)
 
 def mc_put_avg(dst: int, db: int, ds: int, a: int, b: int, w: int, h: int):
-    y = 0
-    while y < h:
-        p = db + y * ds
-        o = y * w
-        x = 0
-        while x < w:
-            mem.write_u8(dst + (p + x), (mem.read_u8(a + (o + x)) + mem.read_u8(b + (o + x)) + 1) >> 1)
-            x = x + 1
-        y = y + 1
+    for y in range(h):
+        mem.avg_u8_span(dst + db + y * ds, a + y * w, b + y * w, w)
 
 def mc_fetch_patch(pool: int, sbase: int, pw_pic: int, ph_pic: int, x0: int, y0: int, patch: int, w: int, h: int):
     """Copy the w x h region whose top-left sample is (x0, y0) of the
@@ -295,233 +273,38 @@ def mc_copy_block(src: int, dst: int, ss: int, ds: int, w: int, h: int):
 # temporary planes and copy passes of mc_filt_* / mc_put_avg.
 
 def mcf_h_put(src: int, sb: int, ss: int, dst: int, db: int, ds: int, w: int, h: int):
-    y = 0
-    while y < h:
-        q = sb + y * ss
-        p = db + y * ds
-        a = mem.read_u8(src + (q - 2))
-        b = mem.read_u8(src + (q - 1))
-        c = mem.read_u8(src + q)
-        dd = mem.read_u8(src + (q + 1))
-        e = mem.read_u8(src + (q + 2))
-        x = 0
-        while x < w:
-            f = mem.read_u8(src + (q + x + 3))
-            v = (a + f - 5 * (b + e) + 20 * (c + dd) + 16) >> 5
-            if v < 0:
-                v = 0
-            elif v > 255:
-                v = 255
-            mem.write_u8(dst + (p + x), v)
-            a = b
-            b = c
-            c = dd
-            dd = e
-            e = f
-            x = x + 1
-        y = y + 1
+    mem.sixtap_h_u8_rect(dst + db, ds, src + sb, ss, w, h)
 
 def mcf_h_avg_src(src: int, sb: int, ss: int, dst: int, db: int, ds: int, w: int, h: int, o: int):
-    y = 0
-    while y < h:
-        q = sb + y * ss
-        p = db + y * ds
-        a = mem.read_u8(src + (q - 2))
-        b = mem.read_u8(src + (q - 1))
-        c = mem.read_u8(src + q)
-        dd = mem.read_u8(src + (q + 1))
-        e = mem.read_u8(src + (q + 2))
-        x = 0
-        while x < w:
-            f = mem.read_u8(src + (q + x + 3))
-            v = (a + f - 5 * (b + e) + 20 * (c + dd) + 16) >> 5
-            if v < 0:
-                v = 0
-            elif v > 255:
-                v = 255
-            mem.write_u8(dst + (p + x), (v + mem.read_u8(src + (q + x + o)) + 1) >> 1)
-            a = b
-            b = c
-            c = dd
-            dd = e
-            e = f
-            x = x + 1
-        y = y + 1
+    mem.sixtap_h_u8_rect(dst + db, ds, src + sb, ss, w, h)
+    for y in range(h):
+        row = dst + db + y * ds
+        mem.avg_u8_span(row, row, src + sb + y * ss + o, w)
 
 def mcf_h_avg_tmp(src: int, sb: int, ss: int, tmp: int, dst: int, db: int, ds: int, w: int, h: int):
-    y = 0
-    while y < h:
-        q = sb + y * ss
-        p = db + y * ds
-        t = y * w
-        a = mem.read_u8(src + (q - 2))
-        b = mem.read_u8(src + (q - 1))
-        c = mem.read_u8(src + q)
-        dd = mem.read_u8(src + (q + 1))
-        e = mem.read_u8(src + (q + 2))
-        x = 0
-        while x < w:
-            f = mem.read_u8(src + (q + x + 3))
-            v = (a + f - 5 * (b + e) + 20 * (c + dd) + 16) >> 5
-            if v < 0:
-                v = 0
-            elif v > 255:
-                v = 255
-            mem.write_u8(dst + (p + x), (v + mem.read_u8(tmp + (t + x)) + 1) >> 1)
-            a = b
-            b = c
-            c = dd
-            dd = e
-            e = f
-            x = x + 1
-        y = y + 1
+    mem.sixtap_h_u8_rect(dst + db, ds, src + sb, ss, w, h)
+    for y in range(h):
+        row = dst + db + y * ds
+        mem.avg_u8_span(row, row, tmp + y * w, w)
 
 def mcf_v_put(src: int, sb: int, ss: int, dst: int, db: int, ds: int, w: int, h: int):
-    x = 0
-    while x < w:
-        q = sb + x
-        p = db + x
-        a = mem.read_u8(src + (q - 2 * ss))
-        b = mem.read_u8(src + (q - ss))
-        c = mem.read_u8(src + q)
-        dd = mem.read_u8(src + (q + ss))
-        e = mem.read_u8(src + (q + 2 * ss))
-        q = q + 3 * ss
-        y = 0
-        while y < h:
-            f = mem.read_u8(src + q)
-            v = (a + f - 5 * (b + e) + 20 * (c + dd) + 16) >> 5
-            if v < 0:
-                v = 0
-            elif v > 255:
-                v = 255
-            mem.write_u8(dst + p, v)
-            a = b
-            b = c
-            c = dd
-            dd = e
-            e = f
-            q = q + ss
-            p = p + ds
-            y = y + 1
-        x = x + 1
+    mem.sixtap_v_u8_rect(dst + db, ds, src + sb, ss, w, h)
 
 def mcf_v_avg_src(src: int, sb: int, ss: int, dst: int, db: int, ds: int, w: int, h: int, o: int):
-    x = 0
-    while x < w:
-        q = sb + x
-        p = db + x
-        a = mem.read_u8(src + (q - 2 * ss))
-        b = mem.read_u8(src + (q - ss))
-        c = mem.read_u8(src + q)
-        dd = mem.read_u8(src + (q + ss))
-        e = mem.read_u8(src + (q + 2 * ss))
-        q = q + 3 * ss
-        y = 0
-        while y < h:
-            f = mem.read_u8(src + q)
-            v = (a + f - 5 * (b + e) + 20 * (c + dd) + 16) >> 5
-            if v < 0:
-                v = 0
-            elif v > 255:
-                v = 255
-            mem.write_u8(dst + p, (v + mem.read_u8(src + (q - 3 * ss + o)) + 1) >> 1)
-            a = b
-            b = c
-            c = dd
-            dd = e
-            e = f
-            q = q + ss
-            p = p + ds
-            y = y + 1
-        x = x + 1
+    mem.sixtap_v_u8_rect(dst + db, ds, src + sb, ss, w, h)
+    for y in range(h):
+        row = dst + db + y * ds
+        mem.avg_u8_span(row, row, src + sb + y * ss + o, w)
 
 def mcf_v_avg_tmp(src: int, sb: int, ss: int, tmp: int, dst: int, db: int, ds: int, w: int, h: int):
-    x = 0
-    while x < w:
-        q = sb + x
-        p = db + x
-        t = x
-        a = mem.read_u8(src + (q - 2 * ss))
-        b = mem.read_u8(src + (q - ss))
-        c = mem.read_u8(src + q)
-        dd = mem.read_u8(src + (q + ss))
-        e = mem.read_u8(src + (q + 2 * ss))
-        q = q + 3 * ss
-        y = 0
-        while y < h:
-            f = mem.read_u8(src + q)
-            v = (a + f - 5 * (b + e) + 20 * (c + dd) + 16) >> 5
-            if v < 0:
-                v = 0
-            elif v > 255:
-                v = 255
-            mem.write_u8(dst + p, (v + mem.read_u8(tmp + t) + 1) >> 1)
-            t = t + w
-            a = b
-            b = c
-            c = dd
-            dd = e
-            e = f
-            q = q + ss
-            p = p + ds
-            y = y + 1
-        x = x + 1
+    mem.sixtap_v_u8_rect(dst + db, ds, src + sb, ss, w, h)
+    for y in range(h):
+        row = dst + db + y * ds
+        mem.avg_u8_span(row, row, tmp + y * w, w)
 
 def mcf_hv_put(src: int, sb: int, ss: int, mid: list[int], dst: int, db: int, ds: int, w: int, h: int):
     """Centre half-sample j straight into the picture."""
-    mc_hmid(src, sb, ss, mid, w, h)
-    x = 0
-    while x < w:
-        m = x
-        p = db + x
-        a = mid[m]
-        b = mid[m + w]
-        c = mid[m + 2 * w]
-        dd = mid[m + 3 * w]
-        e = mid[m + 4 * w]
-        m = m + 5 * w
-        y = 0
-        while y < h:
-            f = mid[m]
-            v = (a + f - 5 * (b + e) + 20 * (c + dd) + 512) >> 10
-            if v < 0:
-                v = 0
-            elif v > 255:
-                v = 255
-            mem.write_u8(dst + p, v)
-            a = b
-            b = c
-            c = dd
-            dd = e
-            e = f
-            m = m + w
-            p = p + ds
-            y = y + 1
-        x = x + 1
-
-def mc_hmid(src: int, sb: int, ss: int, mid: list[int], w: int, h: int):
-    """Unrounded horizontal 6-tap sums for rows -2 .. h+2 into mid (stride w)."""
-    r = 0
-    while r < h + 5:
-        q = sb + (r - 2) * ss
-        o = r * w
-        a = mem.read_u8(src + (q - 2))
-        b = mem.read_u8(src + (q - 1))
-        c = mem.read_u8(src + q)
-        dd = mem.read_u8(src + (q + 1))
-        e = mem.read_u8(src + (q + 2))
-        x = 0
-        while x < w:
-            f = mem.read_u8(src + (q + x + 3))
-            mid[o + x] = a + f - 5 * (b + e) + 20 * (c + dd)
-            a = b
-            b = c
-            c = dd
-            dd = e
-            e = f
-            x = x + 1
-        r = r + 1
+    mem.sixtap_hv_u8_rect(dst + db, ds, src + sb, ss, w, h)
 
 def mc_luma_frac(d: H264Decoder, src: int, g0: int, ss: int, dst: int, ds: int, w: int, h: int, fx: int, fy: int):
     """Quarter-sample luma prediction (fx, fy in 0..3, not both 0) of the
@@ -582,56 +365,6 @@ def mc_luma(d: H264Decoder, slot: int, x0: int, y0: int, w: int, h: int, mx: int
 # sample)
 # ---------------------------------------------------------------------------
 
-def _mc_chroma_packed(src: int, stride: int, dst: int, ds: int, w: int, h: int,
-                      fx: int, fy: int) -> None:
-    mask: u64 = u64(0x00ff00ff00ff00ff)
-    bias: u64 = u64(0x0020002000200020)
-    wa: u64 = u64((8 - fx) * (8 - fy))
-    wb: u64 = u64(fx * (8 - fy))
-    wc: u64 = u64((8 - fx) * fy)
-    wd: u64 = u64(fx * fy)
-    right = 1 if fx != 0 else 0
-    down = stride if fy != 0 else 0
-    for y in range(h):
-        top = src + y * stride
-        bottom = top + down
-        a: u64 = u64(0)
-        b: u64 = u64(0)
-        c: u64 = u64(0)
-        d: u64 = u64(0)
-        if w == 8:
-            a = i64(mem.read_i64(top)).cast_unsigned()
-            b = i64(mem.read_i64(top + right)).cast_unsigned()
-            c = i64(mem.read_i64(bottom)).cast_unsigned()
-            d = i64(mem.read_i64(bottom + right)).cast_unsigned()
-        elif w == 4:
-            a = u64(mem.read_u32(top))
-            b = u64(mem.read_u32(top + right))
-            c = u64(mem.read_u32(bottom))
-            d = u64(mem.read_u32(bottom + right))
-        else:
-            a = u64(mem.read_u16(top))
-            b = u64(mem.read_u16(top + right))
-            c = u64(mem.read_u16(bottom))
-            d = u64(mem.read_u16(bottom + right))
-        # Each widened lane is at most 255 * 64 + 32. The two groups
-        # round once at the same point as the equation for individual samples.
-        even: u64 = (a & mask).wrapping_mul(wa).wrapping_add((b & mask).wrapping_mul(wb))
-        even = even.wrapping_add((c & mask).wrapping_mul(wc)).wrapping_add((d & mask).wrapping_mul(wd))
-        odd: u64 = (a.wrapping_shr(8) & mask).wrapping_mul(wa).wrapping_add((b.wrapping_shr(8) & mask).wrapping_mul(wb))
-        odd = odd.wrapping_add((c.wrapping_shr(8) & mask).wrapping_mul(wc)).wrapping_add((d.wrapping_shr(8) & mask).wrapping_mul(wd))
-        even = even.wrapping_add(bias).wrapping_shr(6) & mask
-        odd = odd.wrapping_add(bias).wrapping_shr(6) & mask
-        packed: int = int((even | odd.wrapping_shl(8)).cast_signed())
-        target = dst + y * ds
-        if w == 8:
-            mem.write_i64(target, packed)
-        elif w == 4:
-            mem.write_u32(target, packed)
-        else:
-            mem.write_u16(target, packed)
-
-
 def mc_chroma_plane(pool: int, sbase: int, cw: int, ch: int, x0: int, y0: int, w: int, h: int, mx: int, my: int, dst: int, ds: int):
     """Predict one chroma block from pool[sbase] into the destination plane."""
     fx = mx & 7
@@ -645,9 +378,8 @@ def mc_chroma_plane(pool: int, sbase: int, cw: int, ch: int, x0: int, y0: int, w
         if fx == 0 and fy == 0:
             mc_copy_block(src, dst, cw, ds, w, h)
             return
-        if w == 8 or w == 4 or w == 2:
-            _mc_chroma_packed(src, cw, dst, ds, w, h, fx, fy)
-            return
+        mem.chroma_mc_u8_rect(dst, ds, src, cw, w, h, fx, fy)
+        return
     wa = (8 - fx) * (8 - fy)
     wb = fx * (8 - fy)
     wc = (8 - fx) * fy
@@ -720,6 +452,13 @@ def _weight_partition(d: H264Decoder, ref: int, x: int, y: int, w: int, h: int) 
         mc_weighted_rows(cr, cr, d.cursor.cwidth, w >> 1, h >> 1, table + 512)
 
 
+def h264_wait_ref(d: H264Decoder, slot: int, lines: int) -> None:
+    """Another decoder is still producing the reference in `slot`."""
+    s: H264Sync | None = d.sync
+    if s is not None:
+        d.frames.ready[slot] = s.wait_lines(slot, d.frames.slot_serial[slot], lines)
+
+
 def mc_predict_partition(d: H264Decoder, bx: int, by: int, w4: int, h4: int, slot: int,
                          mx: int, my: int, temporary: int) -> None:
     lx = d.cursor.mb_x * 16 + bx * 4
@@ -738,6 +477,14 @@ def mc_predict_partition(d: H264Decoder, bx: int, by: int, w4: int, h4: int, slo
         cr = temporary + 320
         width = 16
         cw = 8
+    # lowest line the 6-tap filter reads
+    need: int = ly + h4 * 4 + (my >> 2) + 3
+    if need > d.cursor.height:
+        need = d.cursor.height
+    elif need < 1:
+        need = 1
+    if need > d.frames.ready[slot]:
+        h264_wait_ref(d, slot, need)
     mc_luma(d, slot, lx, ly, w4 * 4, h4 * 4, mx, my, luma, width)
     sb = slot * d.cursor.csize
     mc_chroma_plane(d.cursor.pool_u, sb, d.cursor.cwidth, d.cursor.cheight, cx, cy, w4 * 2, h4 * 2, mx, my, cb, cw)

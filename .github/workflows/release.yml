@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 env:
-  TIGR_REVISION: e4c3cd0d0b3a4b6fcd71a40c2a45c6a302d43f3c
+  TIGR_REVISION: d4f404e4b901f0ac80ee2b2d72a18bebcfea7bf1
 
 jobs:
   build:
@@ -30,53 +30,19 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify the DaoMai bootstrap compiler
+      - name: Verify the released DaoMai compiler
         shell: pwsh
         run: |
-          $archive = Join-Path $env:RUNNER_TEMP 'tigr-v0.2.28-windows-x64-embeddable.zip'
-          $homeDir = Join-Path $env:RUNNER_TEMP 'daomai-seed'
-          $release = 'https://github.com/conkiubebong/Tigr/releases/download/v0.2.28'
-          Invoke-WebRequest "$release/tigr-v0.2.28-windows-x64-embeddable.zip" -OutFile $archive
-          if ((Get-FileHash $archive).Hash -ne '787A62A46AEE60CCDE6DA2CA7120E256947C01A1AEE9C9E674B25AEB07B6B9D6') {
+          $archive = Join-Path $env:RUNNER_TEMP 'tigr-v0.2.50-windows-x64-embeddable.zip'
+          $homeDir = Join-Path $env:RUNNER_TEMP 'daomai-package'
+          $release = 'https://github.com/conkiubebong/Tigr/releases/download/v0.2.50'
+          Invoke-WebRequest "$release/tigr-v0.2.50-windows-x64-embeddable.zip" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne 'B35B51C5E94C6F5752D9DA1BC0DFDCD53CAEA18FC252A4DB5B989E3DEE8D3DF4') {
             throw 'DaoMai archive checksum mismatch'
           }
           Expand-Archive $archive $homeDir
-          $digest = (Get-FileHash "$homeDir/daomai.exe").Hash
-          if ($digest -ne '48812D80962179D118CC85CE11B8C888CF1A0A8F28F70A71D831BB09E3A03373') {
-            throw 'DaoMai executable checksum mismatch'
-          }
-          Write-Host "DaoMai v0.2.28 seed SHA-256 $digest"
-      - name: Build DaoMai at the pinned revision
-        shell: pwsh
-        working-directory: tigr
-        run: |
-          if ((git rev-parse HEAD) -ne $env:TIGR_REVISION) {
-            throw 'DaoMai source revision mismatch'
-          }
-          $seed = Join-Path $env:RUNNER_TEMP 'daomai-seed/daomai.exe'
-          $homeDir = Join-Path $env:RUNNER_TEMP 'daomai-package'
-          $paths = @('compiler', 'compiler/native', 'compiler/pipeline', 'compiler/interp',
-                     'compiler/wasm', 'compiler/rt', 'vendor/tigr_pe', 'vendor/tigr_bytesutil',
-                     'vendor/tigr_sha256', 'vendor/tigr_checksums')
-          $search = foreach ($folder in $paths) { '--path'; $folder }
-          $previous = ''
-          foreach ($stage in 1..4) {
-            $build = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/daomai-stage-$stage"
-            $candidate = Join-Path $build.FullName 'daomai.exe'
-            & $seed build cli/daomai.tg --no-cache @search -o $candidate
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $null = New-Item -ItemType Directory -Path "$build/rt"
-            Copy-Item -Path 'compiler/rt/*.tg' -Destination "$build/rt"
-            $digest = (Get-FileHash $candidate).Hash
-            if ($digest -eq $previous) { break }
-            $seed = $candidate
-            $previous = $digest
-            if ($stage -eq 4) { throw 'DaoMai self-hosting did not reach a fixed point' }
-          }
-          $null = New-Item -ItemType Directory -Path "$homeDir/rt"
-          Copy-Item -LiteralPath $candidate -Destination "$homeDir/daomai.exe"
-          Copy-Item -Path 'compiler/rt/*.tg' -Destination "$homeDir/rt"
-          Write-Host "Self-hosted DaoMai revision $env:TIGR_REVISION SHA-256 $digest"
+          & "$homeDir/daomai.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build the source ZIP and test it in an independent consumer
         shell: pwsh
         run: |
@@ -111,6 +77,8 @@ jobs:
               & $compiler run --strict --path $stdlib "$check.tg"
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
+            & $compiler run --strict --path $stdlib h264_shared_decode.tg -- $consumer
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             foreach ($repeatedCheck in ('wav_resample_api', 'g711_api', 'ima_api', 'aiff_api', 'ogg_opus_api', 'alac_api', 'ms_adpcm_api', 'h264_lifetime')) {
               $fixtureArgs = @()
               if ($repeatedCheck -eq 'h264_lifetime') { $fixtureArgs = @($consumer, '--vectors') }

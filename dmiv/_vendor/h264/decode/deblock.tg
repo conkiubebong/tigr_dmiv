@@ -14,148 +14,6 @@ from dmiv._vendor.h264.decode.state import H264Decoder, MB_I4x4, MB_I16x16, MB_I
 from dmiv._vendor.h264.decode.inter_prediction import motion_x, motion_y, motion_slot
 from dmiv._vendor.h264.entropy.tables import DB_ALPHA, DB_BETA, DB_TC0_1, DB_TC0_2, DB_TC0_3, CHROMA_QP
 
-def db_tc0(index_a: int, bs: int) -> int:
-    if bs == 1:
-        return DB_TC0_1[index_a]
-    if bs == 2:
-        return DB_TC0_2[index_a]
-    return DB_TC0_3[index_a]
-
-def db_luma(plane: int, q0i: int, step: int, lstep: int, bs: int, thresholds: int):
-    """Filter four luma lines across one edge segment. q0i is the index of
-    q0 on the first line, `step` the distance between samples across the
-    edge, `lstep` the distance between lines."""
-    alpha = thresholds & 255
-    beta = (thresholds >> 8) & 255
-    tc0 = db_tc0(thresholds >> 16, bs) if bs < 4 else 0
-    n = 0
-    while n < 4:
-        i = q0i + n * lstep
-        p0 = mem.read_u8(plane + (i - step))
-        q0 = mem.read_u8(plane + i)
-        dpq = p0 - q0
-        if dpq < 0:
-            dpq = 0 - dpq
-        if dpq < alpha:
-            p1 = mem.read_u8(plane + (i - 2 * step))
-            q1 = mem.read_u8(plane + (i + step))
-            d1 = p1 - p0
-            if d1 < 0:
-                d1 = 0 - d1
-            d2 = q1 - q0
-            if d2 < 0:
-                d2 = 0 - d2
-            if d1 < beta and d2 < beta:
-                p2 = mem.read_u8(plane + (i - 3 * step))
-                q2 = mem.read_u8(plane + (i + 2 * step))
-                ap = p2 - p0
-                if ap < 0:
-                    ap = 0 - ap
-                aq = q2 - q0
-                if aq < 0:
-                    aq = 0 - aq
-                if bs < 4:
-                    tc = tc0
-                    if ap < beta:
-                        tc = tc + 1
-                    if aq < beta:
-                        tc = tc + 1
-                    delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3
-                    if delta < 0 - tc:
-                        delta = 0 - tc
-                    elif delta > tc:
-                        delta = tc
-                    v = p0 + delta
-                    if v < 0:
-                        v = 0
-                    elif v > 255:
-                        v = 255
-                    mem.write_u8(plane + (i - step), v)
-                    v = q0 - delta
-                    if v < 0:
-                        v = 0
-                    elif v > 255:
-                        v = 255
-                    mem.write_u8(plane + i, v)
-                    if ap < beta:
-                        dl = (p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1
-                        if dl < 0 - tc0:
-                            dl = 0 - tc0
-                        elif dl > tc0:
-                            dl = tc0
-                        mem.write_u8(plane + (i - 2 * step), p1 + dl)
-                    if aq < beta:
-                        dl = (q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1
-                        if dl < 0 - tc0:
-                            dl = 0 - tc0
-                        elif dl > tc0:
-                            dl = tc0
-                        mem.write_u8(plane + (i + step), q1 + dl)
-                else:
-                    small = dpq < ((alpha >> 2) + 2)
-                    if ap < beta and small:
-                        p3 = mem.read_u8(plane + (i - 4 * step))
-                        mem.write_u8(plane + (i - step), (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3)
-                        mem.write_u8(plane + (i - 2 * step), (p2 + p1 + p0 + q0 + 2) >> 2)
-                        mem.write_u8(plane + (i - 3 * step), (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3)
-                    else:
-                        mem.write_u8(plane + (i - step), (2 * p1 + p0 + q1 + 2) >> 2)
-                    if aq < beta and small:
-                        q3 = mem.read_u8(plane + (i + 3 * step))
-                        mem.write_u8(plane + i, (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3)
-                        mem.write_u8(plane + (i + step), (p0 + q0 + q1 + q2 + 2) >> 2)
-                        mem.write_u8(plane + (i + 2 * step), (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3)
-                    else:
-                        mem.write_u8(plane + i, (2 * q1 + q0 + p1 + 2) >> 2)
-        n = n + 1
-
-def db_chroma(plane: int, q0i: int, step: int, lstep: int, bs: int, thresholds: int):
-    """Filter two chroma lines across one edge segment."""
-    alpha = thresholds & 255
-    beta = (thresholds >> 8) & 255
-    tc0 = db_tc0(thresholds >> 16, bs) if bs < 4 else 0
-    n = 0
-    while n < 2:
-        i = q0i + n * lstep
-        p0 = mem.read_u8(plane + (i - step))
-        q0 = mem.read_u8(plane + i)
-        dpq = p0 - q0
-        if dpq < 0:
-            dpq = 0 - dpq
-        if dpq < alpha:
-            p1 = mem.read_u8(plane + (i - 2 * step))
-            q1 = mem.read_u8(plane + (i + step))
-            d1 = p1 - p0
-            if d1 < 0:
-                d1 = 0 - d1
-            d2 = q1 - q0
-            if d2 < 0:
-                d2 = 0 - d2
-            if d1 < beta and d2 < beta:
-                if bs < 4:
-                    tc = tc0 + 1
-                    delta = (((q0 - p0) << 2) + (p1 - q1) + 4) >> 3
-                    if delta < 0 - tc:
-                        delta = 0 - tc
-                    elif delta > tc:
-                        delta = tc
-                    v = p0 + delta
-                    if v < 0:
-                        v = 0
-                    elif v > 255:
-                        v = 255
-                    mem.write_u8(plane + (i - step), v)
-                    v = q0 - delta
-                    if v < 0:
-                        v = 0
-                    elif v > 255:
-                        v = 255
-                    mem.write_u8(plane + i, v)
-                else:
-                    mem.write_u8(plane + (i - step), (2 * p1 + p0 + q1 + 2) >> 2)
-                    mem.write_u8(plane + i, (2 * q1 + q0 + p1 + 2) >> 2)
-        n = n + 1
-
 def clip51(v: int) -> int:
     if v < 0:
         return 0
@@ -208,17 +66,15 @@ def _filter_direction(d: H264Decoder, mb: int, sl: int, gbase: int, ybase: int, 
     across = b4w if horizontal else 1
     along = 1 if horizontal else b4w
     ystep = w if horizontal else 1
-    yline = 1 if horizontal else w
     cstep = cw if horizontal else 1
-    cline = 1 if horizontal else cw
 
     qp = d.blocks.mb_qp[mb]
     off_a = d.blocks.sl_alpha[sl] * 2
     off_b = d.blocks.sl_beta[sl] * 2
     off_u = d.parameters.pps.chroma_qp_offset
     off_v = d.parameters.pps.chroma_qp_offset2
-    qp_u = CHROMA_QP[clip51(qp + off_u)]
-    qp_v = CHROMA_QP[clip51(qp + off_v)]
+    qp_u = CHROMA_QP[min(51, max(0, qp + off_u))]
+    qp_v = CHROMA_QP[min(51, max(0, qp + off_v))]
     inner_y = _thresholds(qp, off_a, off_b)
     inner_u = _thresholds(qp_u, off_a, off_b)
     inner_v = inner_u if qp_v == qp_u else _thresholds(qp_v, off_a, off_b)
@@ -239,8 +95,8 @@ def _filter_direction(d: H264Decoder, mb: int, sl: int, gbase: int, ybase: int, 
             prior_b = prior_kind == MB_B
             intra_strength = 4 if intra or prior_kind < MB_P else 0
             thresholds_y = _thresholds((qp + prior_qp + 1) >> 1, off_a, off_b)
-            edge_u = (qp_u + CHROMA_QP[clip51(prior_qp + off_u)] + 1) >> 1
-            edge_v = (qp_v + CHROMA_QP[clip51(prior_qp + off_v)] + 1) >> 1
+            edge_u = (qp_u + CHROMA_QP[min(51, max(0, prior_qp + off_u))] + 1) >> 1
+            edge_v = (qp_v + CHROMA_QP[min(51, max(0, prior_qp + off_v))] + 1) >> 1
             thresholds_u = _thresholds(edge_u, off_a, off_b)
             thresholds_v = thresholds_u if edge_u == edge_v else _thresholds(edge_v, off_a, off_b)
         elif (e & 1) != 0:
@@ -253,7 +109,12 @@ def _filter_direction(d: H264Decoder, mb: int, sl: int, gbase: int, ybase: int, 
             g = gbase + e * across
             y = ybase + 4 * e * ystep
             c = cbase + 2 * e * cstep
-            for _ in range(4):
+            # One tc0 byte per 4x4 segment; 255 leaves the segment alone.
+            tc_y = 0
+            tc_u = 0
+            tc_v = 0
+            filtered = False
+            for i in range(4):
                 bs = intra_strength
                 if bs == 0:
                     p = g - across
@@ -266,16 +127,50 @@ def _filter_direction(d: H264Decoder, mb: int, sl: int, gbase: int, ybase: int, 
                         b1 = list1[p] if prior_b else 0
                         if (a0 != b0 or a1 != b1) and _predictions_differ(a0, a1, b0, b1):
                             bs = 1
-                if bs != 0:
-                    if thresholds_y != 0:
-                        db_luma(d.cursor.pool_y, y, ystep, yline, bs, thresholds_y)
-                    if thresholds_u != 0:
-                        db_chroma(d.cursor.pool_u, c, cstep, cline, bs, thresholds_u)
-                    if thresholds_v != 0:
-                        db_chroma(d.cursor.pool_v, c, cstep, cline, bs, thresholds_v)
+                lane = i * 8
+                if bs == 0:
+                    tc_y |= 255 << lane
+                    tc_u |= 255 << lane
+                    tc_v |= 255 << lane
+                else:
+                    filtered = True
+                    if bs == 1:
+                        tc_y |= DB_TC0_1[thresholds_y >> 16] << lane
+                        tc_u |= DB_TC0_1[thresholds_u >> 16] << lane
+                        tc_v |= DB_TC0_1[thresholds_v >> 16] << lane
+                    elif bs == 2:
+                        tc_y |= DB_TC0_2[thresholds_y >> 16] << lane
+                        tc_u |= DB_TC0_2[thresholds_u >> 16] << lane
+                        tc_v |= DB_TC0_2[thresholds_v >> 16] << lane
+                    elif bs == 3:
+                        tc_y |= DB_TC0_3[thresholds_y >> 16] << lane
+                        tc_u |= DB_TC0_3[thresholds_u >> 16] << lane
+                        tc_v |= DB_TC0_3[thresholds_v >> 16] << lane
                 g += along
-                y += 4 * yline
-                c += 2 * cline
+            if filtered:
+                # bS 4 is uniform along a frame-picture edge.
+                if intra_strength == 4:
+                    tc_y = -1
+                    tc_u = -1
+                    tc_v = -1
+                if thresholds_y != 0:
+                    luma = d.cursor.pool_y + y
+                    if horizontal:
+                        mem.deblock_luma_h(luma, w, thresholds_y & 255, (thresholds_y >> 8) & 255, tc_y)
+                    else:
+                        mem.deblock_luma_v(luma, w, thresholds_y & 255, (thresholds_y >> 8) & 255, tc_y)
+                if thresholds_u != 0:
+                    cb = d.cursor.pool_u + c
+                    if horizontal:
+                        mem.deblock_chroma_h(cb, cw, thresholds_u & 255, (thresholds_u >> 8) & 255, tc_u)
+                    else:
+                        mem.deblock_chroma_v(cb, cw, thresholds_u & 255, (thresholds_u >> 8) & 255, tc_u)
+                if thresholds_v != 0:
+                    cr = d.cursor.pool_v + c
+                    if horizontal:
+                        mem.deblock_chroma_h(cr, cw, thresholds_v & 255, (thresholds_v >> 8) & 255, tc_v)
+                    else:
+                        mem.deblock_chroma_v(cr, cw, thresholds_v & 255, (thresholds_v >> 8) & 255, tc_v)
         e += edge_step
 
 
@@ -300,16 +195,10 @@ def deblock_mb(d: H264Decoder, mb: int):
     _filter_direction(d, mb, sl, gbase, ybase, cbase, filter_top, True)
 
 
-def deblock_picture(d: H264Decoder):
-    """Deblock the current picture in place."""
-    total = d.cursor.mbw * d.cursor.mbh
-    any_on = False
-    for v in d.blocks.sl_disable:
-        if v != 1:
-            any_on = True
-    if not any_on:
-        return
-    mb = 0
-    while mb < total:
+def deblock_row(d: H264Decoder, row: int):
+    """Deblock one macroblock row of the current picture in place. Rows go top to bottom."""
+    mb = row * d.cursor.mbw
+    end = mb + d.cursor.mbw
+    while mb < end:
         deblock_mb(d, mb)
         mb = mb + 1

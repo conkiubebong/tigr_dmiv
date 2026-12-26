@@ -172,13 +172,20 @@ def cabac_bin(c: Cabac, r: BitReader, index: int) -> int:
         c.contexts[index] = (CABAC_NEXT_LPS[state] << 1) | mps
         shift = entry & 7
         c.range = lps << shift
-        c.offset = _shift_offset(c, r, offset - cutoff, shift)
+        # _shift_offset inlined: every Tigr call pays a recursion-depth check.
+        shifted = (offset - cutoff) << shift
+        if (shifted & _BUFFER_MASK) == 0:
+            shifted = _refill(c, r, shifted, shift)
+        c.offset = shifted
         return bit
     if state < 62:
         c.contexts[index] = packed + 2
     if interval < 256:
         c.range = interval << 1
-        c.offset = _shift_offset(c, r, offset, 1)
+        shifted = offset << 1
+        if (shifted & _BUFFER_MASK) == 0:
+            shifted = _refill(c, r, shifted, 1)
+        c.offset = shifted
     else:
         c.range = interval
     return mps

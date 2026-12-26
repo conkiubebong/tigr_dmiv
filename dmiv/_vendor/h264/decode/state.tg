@@ -14,6 +14,7 @@
 
 from dmiv._vendor.h264.bitstream.reader import BitReader
 from dmiv._vendor.h264.entropy.cabac import Cabac
+from dmiv._vendor.h264.decode.sync import H264Sync
 
 # --- return codes of the public entry points -------------------------------
 H264_OK: int = 0
@@ -323,12 +324,11 @@ class _ParameterSets:
 
 
 class _ColocatedMotion:
-    records: list[list[int]]
+    # the motion records themselves are in the frame pool, at cursor.col_base
     identities: list[int]
     original_refs: list[int]
 
     def __init__(self) -> None:
-        self.records = []
         self.identities = []
         self.original_refs = []
 
@@ -381,6 +381,11 @@ class _ReferencePictures:
     slot_ref_num: list[int]      # PicNum for short-term slots, LongTermPicNum for long-term slots
     slot_poc: list[int]
     max_long_index: int
+    slot_serial: list[int]       # access unit of the picture a slot holds
+    slot_last_read: list[int]    # latest access unit that reads the slot
+    ready: list[int]             # final luma lines known for the picture in a slot
+    # sample pools and motion when not shared; interpolation scratch
+    scratch_store: list[int]
     # --- current picture --------------------------------------------------
     ref_list: list[int]
     control: _PictureControl
@@ -392,6 +397,10 @@ class _ReferencePictures:
         self.slot_ref_num = []
         self.slot_poc = []
         self.max_long_index = -1
+        self.slot_serial = []
+        self.slot_last_read = []
+        self.ready = []
+        self.scratch_store = []
         self.ref_list = []
         self.control = _PictureControl()
 
@@ -535,7 +544,7 @@ class _DecodeCursor:
     dropped: int                # pictures abandoned because of errors or missing slices
     cur_has_p: int
     cur_has_b: bool
-    skip_before_picture: int
+    all_skip: bool              # every completed row of the current picture is P_Skip
     common_skip_ref: int        # -2 before the first P slice, -1 for mixed or missing references
     st_i4: int
     st_i16: int
@@ -550,8 +559,21 @@ class _DecodeCursor:
     st_reorder: int
     st_mmco: int
     st_frac_mv: int
+    # --- shared decoding ---------------------------------------------------
+    header_only: int            # 1: follow headers and references, reconstruct nothing
+    serial: int                 # number of the access unit being decoded
+    extra_slots: int            # pictures beyond the DPB, so that slots are not reused at once
+    dpb_slots: int              # nslots - extra_slots
+    deblocked_rows: int
+    col_base: int               # co-located motion: one word per 4x4 block and slot
 
     def __init__(self) -> None:
+        self.header_only = 0
+        self.serial = 0
+        self.extra_slots = 0
+        self.dpb_slots = 0
+        self.deblocked_rows = 0
+        self.col_base = 0
         self.ready = 0
         self.err = 0
         self.unsup = 0
@@ -627,7 +649,7 @@ class _DecodeCursor:
         self.dropped = 0
         self.cur_has_p = 0
         self.cur_has_b = False
-        self.skip_before_picture = 0
+        self.all_skip = True
         self.common_skip_ref = -2
         self.st_i4 = 0
         self.st_i16 = 0
@@ -658,8 +680,10 @@ class H264Decoder:
     residual: _ResidualWorkspace
     scratch: _PredictionWorkspace
     cursor: _DecodeCursor
+    sync: H264Sync | None
 
     def __init__(self) -> None:
+        self.sync = None
         self.err_msg = ""
         self.br = BitReader()
         self.parameters = _ParameterSets()

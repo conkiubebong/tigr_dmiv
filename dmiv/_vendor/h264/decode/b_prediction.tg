@@ -2,36 +2,50 @@
 """Frame-only B prediction, including spatial and temporal direct motion."""
 
 import mem
-from dmiv._vendor.h264.decode.state import H264Decoder, H264_ERR_MISSING_REF, MB_P, MB_B, SLOT_LONG, set_error
-from dmiv._vendor.h264.decode.inter_prediction import mc_predict_partition, motion_ref, motion_slot, motion_x, motion_y, mv_predict_grid, mv_store_grid, pack_motion
+from dmiv._vendor.h264.decode.state import H264Decoder, H264_ERR_MISSING_REF, MB_P, MB_PSKIP, MB_B, SLOT_LONG, set_error
+from dmiv._vendor.h264.decode.inter_prediction import h264_wait_ref, mc_predict_partition, motion_ref, motion_slot, motion_x, motion_y, mv_predict_grid, mv_store_grid, pack_motion
 
 
-def retain_colocated_motion(d: H264Decoder) -> None:
+def retain_colocated_identity(d: H264Decoder) -> None:
+    """Which pictures the slots held while this reference picture was decoded."""
     # Baseline, including constrained Baseline, cannot supply B slices.
     if d.parameters.sps.profile_idc == 66 or (d.parameters.sps.constraint_flags & 128) != 0:
         return
     history = d.frames.control.bidirectional.history
-    if len(history.records) == 0:
-        for _ in range(d.cursor.nslots):
-            records: list[int] = []
-            history.records.append(records)
+    if len(history.identities) == 0:
         history.identities.resize(d.cursor.nslots)
         history.original_refs.resize(d.cursor.nslots * d.cursor.nslots)
     slot = d.cursor.cur_slot
     history.identities[slot] = d.cursor.pictures + 1
-    colocated: list[int] = history.records[slot]
     if d.cursor.cur_has_p == 0 and not d.cursor.cur_has_b:
-        colocated.resize(0)
         return
     for i in range(d.cursor.nslots):
         # A slot may be reused after this picture was decoded. Preserve the
         # original picture identity instead of matching that slot at use.
         history.original_refs[slot * d.cursor.nslots + i] = history.identities[i]
+
+
+def retain_colocated_row(d: H264Decoder, row: int) -> None:
+    """Store the motion of one macroblock row for later direct prediction (zero for intra)."""
+    if d.parameters.sps.profile_idc == 66 or (d.parameters.sps.constraint_flags & 128) != 0:
+        return
     stride = d.cursor.b4w
-    colocated.resize(d.cursor.mbw * d.cursor.mbh * 16)
-    for mb in range(d.cursor.mbw * d.cursor.mbh):
-        kind = d.blocks.mb_kind[mb]
-        origin = (mb // d.cursor.mbw) * stride * 4 + (mb % d.cursor.mbw) * 4
+    base: int = d.cursor.col_base + d.cursor.cur_slot * d.cursor.mbw * d.cursor.mbh * 128
+    first: int = row * d.cursor.mbw
+    inter_p = True
+    for mb in range(first, first + d.cursor.mbw):
+        if d.blocks.mb_kind[mb] != MB_P and d.blocks.mb_kind[mb] != MB_PSKIP:
+            inter_p = False
+            break
+    if inter_p:
+        # the stored records of a row of P macroblocks are its motion as it stands
+        start: int = first * 128
+        source: int = mem.address_of(d.blocks.neighbours.motion)
+        mem.copy(base + start, source + start, d.cursor.mbw * 128)
+        return
+    for mbx in range(d.cursor.mbw):
+        kind = d.blocks.mb_kind[first + mbx]
+        origin = row * 4 * stride + mbx * 4
         for by in range(4):
             for bx in range(4):
                 at = origin + by * stride + bx
@@ -40,8 +54,7 @@ def retain_colocated_motion(d: H264Decoder) -> None:
                     record = d.blocks.neighbours.motion[at]
                     if record == 0 and kind == MB_B:
                         record = d.frames.control.bidirectional.motion[at]
-                colocated[at] = record
-
+                mem.write_i64(base + at * 8, record)
 
 def _spatial_ref(d: H264Decoder, grid: list[int]) -> int:
     stride = d.cursor.b4w
@@ -86,12 +99,12 @@ def b_direct(d: H264Decoder, bx: int, by: int, w4: int, h4: int) -> int:
         cx = (bx >> 1) * 3
         cy = (by >> 1) * 3
     record = 0
-    history = b.history
-    if len(history.records) != 0:
-        colocated: list[int] = history.records[col]
-        if len(colocated) != 0:
-            grid_at = (d.cursor.mb_y * 4 + cy) * d.cursor.b4w + d.cursor.mb_x * 4 + cx
-            record = colocated[grid_at]
+    if len(b.history.identities) != 0:
+        need: int = (d.cursor.mb_y + 1) * 16 - 4
+        if need > d.frames.ready[col]:
+            h264_wait_ref(d, col, need)
+        grid_at = col * d.cursor.mbw * d.cursor.mbh * 16 + (d.cursor.mb_y * 4 + cy) * d.cursor.b4w + d.cursor.mb_x * 4 + cx
+        record = mem.read_i64(d.cursor.col_base + grid_at * 8)
     rx0 = 0
     ry0 = 0
     rx1 = 0
@@ -174,10 +187,7 @@ def prepare_b_prediction(d: H264Decoder) -> None:
                 b.plan.implicit_weights[i * count1 + j] = weight
     col = b.refs[0]
     history = b.history
-    if d.parameters.sh.direct_spatial or col < 0 or len(history.records) == 0:
-        return
-    colocated: list[int] = history.records[col]
-    if len(colocated) == 0:
+    if d.parameters.sh.direct_spatial or col < 0 or len(history.identities) == 0:
         return
     nslots = d.cursor.nslots
     b.plan.colocated_refs.resize(nslots)
@@ -201,21 +211,39 @@ def prepare_b_prediction(d: H264Decoder) -> None:
 
 
 def _average(dst: int, stride: int, second: int, second_stride: int, w: int, h: int) -> None:
-    # ceil((a + b) / 2) is (a | b) - ((a ^ b) >> 1).
-    # Clear the high bit of each byte after shifting to keep lanes independent.
+    for y in range(h):
+        row = dst + y * stride
+        mem.avg_u8_span(row, row, second + y * second_stride, w)
+
+def _blend(dst: int, stride: int, second: int, second_stride: int, w: int, h: int,
+           left: int, right: int, shift: int, rounding: int) -> None:
+    mask: u64 = u64(0x00ff00ff00ff00ff)
+    bias: u64 = u64(rounding * 0x0001000100010001)
+    wl: u64 = u64(left)
+    wr: u64 = u64(right)
     for y in range(h):
         row = dst + y * stride
         other = second + y * second_stride
-        if w == 2:
-            a = mem.read_u16(row)
-            b = mem.read_u16(other)
-            mem.write_u16(row, (a | b) - (((a ^ b) >> 1) & 0x7f7f))
-        else:
-            x = 0
-            while x < w:
-                a = mem.read_u32(row + x)
-                b = mem.read_u32(other + x)
-                mem.write_u32(row + x, (a | b) - (((a ^ b) >> 1) & 0x7f7f7f7f))
+        x = 0
+        while x < w:
+            a: u64 = u64(0)
+            b: u64 = u64(0)
+            if w >= 8:
+                a = i64(mem.read_i64(row + x)).cast_unsigned()
+                b = i64(mem.read_i64(other + x)).cast_unsigned()
+            else:
+                a = u64(mem.read_u32(row + x))
+                b = u64(mem.read_u32(other + x))
+            even: u64 = (a & mask).wrapping_mul(wl).wrapping_add((b & mask).wrapping_mul(wr))
+            odd: u64 = (a.wrapping_shr(8) & mask).wrapping_mul(wl).wrapping_add((b.wrapping_shr(8) & mask).wrapping_mul(wr))
+            even = even.wrapping_add(bias).wrapping_shr(shift) & mask
+            odd = odd.wrapping_add(bias).wrapping_shr(shift) & mask
+            packed: int = int((even | odd.wrapping_shl(8)).cast_signed())
+            if w >= 8:
+                mem.write_i64(row + x, packed)
+                x += 8
+            else:
+                mem.write_u32(row + x, packed)
                 x += 4
 
 
@@ -225,6 +253,12 @@ def _combine(dst: int, stride: int, secondary: int, secondary_stride: int, w: in
         _average(dst, stride, secondary, secondary_stride, w, h)
         return
     rounding = 0 if shift == 0 else 1 << (shift - 1)
+    # Implicit weights: non-negative and summing to 1 << shift never clip, and
+    # each 16-bit lane holds at most 255 * 128 + 64.
+    if (secondary != 0 and offset == 0 and 0 < shift <= 7 and left >= 0 and right >= 0 and
+            left + right == (1 << shift) and w >= 4):
+        _blend(dst, stride, secondary, secondary_stride, w, h, left, right, shift, rounding)
+        return
     for y in range(h):
         row = dst + y * stride
         other = secondary + y * secondary_stride
