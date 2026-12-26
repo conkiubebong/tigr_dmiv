@@ -13,20 +13,16 @@ def check_planes(decoder: H264Decoder, mb_width: int, mb_height: int, slots: int
 
     luma_bytes: int = slots * mb_width * mb_height * 16 * 16
     chroma_bytes: int = slots * mb_width * mb_height * 8 * 8
-    # planes, then one motion word per 4x4 block and slot, aligned to a word
-    motion_at: int = (luma_bytes + 2 * chroma_bytes + 7) // 8 * 8
-    pool_bytes: int = motion_at + slots * mb_width * mb_height * 16 * 8
-    assert len(decoder.frames.frame_store) == pool_bytes // 8
-    assert len(decoder.frames.scratch_store) == (21 * 21 + 16 * 16 + 7) // 8
+    packed_bytes: int = luma_bytes + 2 * chroma_bytes + 21 * 21 + 16 * 16
+    assert len(decoder.frames.frame_store) == (packed_bytes + 7) // 8
     assert decoder.cursor.pool_u == decoder.cursor.pool_y + luma_bytes
     assert decoder.cursor.pool_v == decoder.cursor.pool_u + chroma_bytes
-    assert decoder.cursor.col_base == decoder.cursor.pool_y + motion_at
-    assert decoder.cursor.patch == mem.address_of(decoder.frames.scratch_store)
+    assert decoder.cursor.patch == decoder.cursor.pool_v + chroma_bytes
     assert decoder.cursor.ta == decoder.cursor.patch + 21 * 21
 
     last_y: int = decoder.cursor.pool_u - 1
     last_u: int = decoder.cursor.pool_v - 1
-    last_v: int = decoder.cursor.pool_v + chroma_bytes - 1
+    last_v: int = decoder.cursor.patch - 1
     last_patch: int = decoder.cursor.ta - 1
     last_sample: int = decoder.cursor.ta + 16 * 16 - 1
     assert mem.read_u8(last_y) == 0 and mem.read_u8(last_u) == 0
@@ -51,9 +47,8 @@ def check(rounds: int) -> None:
         check_planes(decoder, 24 + i % 2, 17, 2 + i % 3)
     h264_release_frames(decoder)
     h264_release_frames(decoder)
-    assert len(decoder.frames.frame_store) == 0 and len(decoder.frames.scratch_store) == 0
+    assert len(decoder.frames.frame_store) == 0
     assert decoder.cursor.pool_y == 0 and decoder.cursor.pool_u == 0 and decoder.cursor.pool_v == 0
-    assert decoder.cursor.col_base == 0
     assert decoder.cursor.patch == 0 and decoder.cursor.ta == 0
 
 

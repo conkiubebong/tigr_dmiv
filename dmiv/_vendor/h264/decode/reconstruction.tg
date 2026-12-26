@@ -33,13 +33,66 @@ def idct4x4_add(coef: list[int], co: int, plane: int, po: int, stride: int):
     """8.5.12.2 + 8.5.14: inverse transform of the 16 scaled coefficients
     coef[co..co+16) (raster order), rounding, add to the 4x4 block at
     plane[po], clip. The coefficients are set to zero afterwards."""
-    # Pack to the kernel's 16-bit words in place: word k lies below element k.
-    base = mem.address_of(coef) + co * 8
-    for k in range(16):
-        mem.write_u16(base + 2 * k, coef[co + k] & 65535)
-    mem.idct4x4_add_u8(plane + po, stride, base)
-    for k in range(16):
-        coef[co + k] = 0
+    i = 0
+    while i < 4:
+        o = co + 4 * i
+        a0 = coef[o]
+        a1 = coef[o + 1]
+        a2 = coef[o + 2]
+        a3 = coef[o + 3]
+        e0 = a0 + a2
+        e1 = a0 - a2
+        e2 = (a1 >> 1) - a3
+        e3 = a1 + (a3 >> 1)
+        coef[o] = e0 + e3
+        coef[o + 1] = e1 + e2
+        coef[o + 2] = e1 - e2
+        coef[o + 3] = e0 - e3
+        i = i + 1
+    j = 0
+    while j < 4:
+        o = co + j
+        a0 = coef[o]
+        a1 = coef[o + 4]
+        a2 = coef[o + 8]
+        a3 = coef[o + 12]
+        coef[o] = 0
+        coef[o + 4] = 0
+        coef[o + 8] = 0
+        coef[o + 12] = 0
+        e0 = a0 + a2
+        e1 = a0 - a2
+        e2 = (a1 >> 1) - a3
+        e3 = a1 + (a3 >> 1)
+        p = po + j
+        v = mem.read_u8(plane + p) + ((e0 + e3 + 32) >> 6)
+        if v < 0:
+            v = 0
+        elif v > 255:
+            v = 255
+        mem.write_u8(plane + p, v)
+        p = p + stride
+        v = mem.read_u8(plane + p) + ((e1 + e2 + 32) >> 6)
+        if v < 0:
+            v = 0
+        elif v > 255:
+            v = 255
+        mem.write_u8(plane + p, v)
+        p = p + stride
+        v = mem.read_u8(plane + p) + ((e1 - e2 + 32) >> 6)
+        if v < 0:
+            v = 0
+        elif v > 255:
+            v = 255
+        mem.write_u8(plane + p, v)
+        p = p + stride
+        v = mem.read_u8(plane + p) + ((e0 - e3 + 32) >> 6)
+        if v < 0:
+            v = 0
+        elif v > 255:
+            v = 255
+        mem.write_u8(plane + p, v)
+        j = j + 1
 
 def idct_dc_add(dc: int, plane: int, po: int, stride: int):
     """Same as idct4x4_add for a block whose only non-zero coefficient is

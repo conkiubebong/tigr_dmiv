@@ -22,12 +22,11 @@ from dmiv._vendor.h264.entropy.tables import NORM_ADJUST, POS_CLASS
 from dmiv._vendor.h264.bitstream.parameters import parse_sps_with_poc, parse_pps, sps_store, pps_store, parse_slice_header
 from dmiv._vendor.h264.bitstream.scaling_lists import prepare_scaling, store_scaling_lists
 from dmiv._vendor.h264.decode.macroblock import decode_slice_data
-from dmiv._vendor.h264.decode.rows import complete_rows
-from dmiv._vendor.h264.decode.sync import H264Sync
+from dmiv._vendor.h264.decode.deblock import deblock_picture
 from dmiv._vendor.h264.decode.display_queue import h264_discard_output, h264_output_pending, h264_publish_picture
 from dmiv._vendor.h264.decode.picture_order import update_picture_order
 from dmiv._vendor.h264.decode.references import clear_references, build_ref_list, build_b_ref_lists, save_picture_marking, picture_marking_matches, mark_decoded_reference
-from dmiv._vendor.h264.decode.b_prediction import prepare_b_prediction, retain_colocated_identity
+from dmiv._vendor.h264.decode.b_prediction import prepare_b_prediction, retain_colocated_motion
 
 def h264_init(d: H264Decoder):
     """Build the tables and scratch buffers. Call once per decoder."""
@@ -87,8 +86,6 @@ def alloc_sequence(d: H264Decoder, nslots: int):
     d.cursor.csize = d.cursor.cwidth * d.cursor.cheight
     d.cursor.b4w = d.cursor.mbw * 4
     d.cursor.b2w = d.cursor.mbw * 2
-    d.cursor.dpb_slots = nslots
-    nslots += d.cursor.extra_slots
     d.cursor.nslots = nslots
     luma_bytes: int = nslots * d.cursor.ysize
     chroma_bytes: int = nslots * d.cursor.csize
@@ -97,28 +94,13 @@ def alloc_sequence(d: H264Decoder, nslots: int):
     half_sample_bytes: int = 16 * 16
     # The owning word list is resized before taking addresses. Each stored
     # sample occupies one byte, and the trailing scratch spans share its lifetime.
-    motion_at: int = (picture_bytes + 7) // 8 * 8
-    pool_bytes: int = motion_at + nslots * d.cursor.mbw * d.cursor.mbh * 16 * 8
     d.frames.frame_store = []
-    s: H264Sync | None = d.sync
-    if s is None:
-        d.frames.frame_store.resize(pool_bytes // 8)
-        d.cursor.pool_y = mem.address_of(d.frames.frame_store)
-    else:
-        d.cursor.pool_y = s.pool(pool_bytes)
+    d.frames.frame_store.resize((picture_bytes + patch_bytes + half_sample_bytes + 7) // 8)
+    d.cursor.pool_y = mem.address_of(d.frames.frame_store)
     d.cursor.pool_u = d.cursor.pool_y + luma_bytes
     d.cursor.pool_v = d.cursor.pool_u + chroma_bytes
-    d.cursor.col_base = d.cursor.pool_y + motion_at
-    d.frames.scratch_store = []
-    d.frames.scratch_store.resize((patch_bytes + half_sample_bytes + 7) // 8)
-    d.cursor.patch = mem.address_of(d.frames.scratch_store)
+    d.cursor.patch = d.cursor.pool_y + picture_bytes
     d.cursor.ta = d.cursor.patch + patch_bytes
-    d.frames.slot_serial = []
-    fill_zeros(d.frames.slot_serial, nslots)
-    d.frames.slot_last_read = []
-    fill_zeros(d.frames.slot_last_read, nslots)
-    d.frames.ready = []
-    fill_value(d.frames.ready, nslots, 1 << 30 if s is None else 0)
     d.frames.slot_state = []
     fill_zeros(d.frames.slot_state, nslots)
     d.frames.slot_frame_num = []
@@ -167,7 +149,7 @@ def start_picture(d: H264Decoder, nal_type: int, ref_idc: int) -> int:
         buffer = d.parameters.sps.max_dec_frame_buffering
     want = max(1, buffer) + 1
     reconfigure: bool = (d.cursor.mbw != d.parameters.sps.mb_width or d.cursor.mbh != d.parameters.sps.mb_height or
-                         d.cursor.dpb_slots != want or d.cursor.reorder_limit != depth)
+                         d.cursor.nslots != want or d.cursor.reorder_limit != depth)
     if reconfigure and nal_type != 5:
         return set_error(d, H264_ERR_MISSING_REF, "sequence parameters changed without an IDR picture")
     max_fn = 1 << d.parameters.sps.log2_max_frame_num
@@ -206,18 +188,11 @@ def start_picture(d: H264Decoder, nal_type: int, ref_idc: int) -> int:
     # --- frame store slot ---
     d.cursor.cur_slot = -1
     slot = -1
-    if d.cursor.extra_slots == 0:
-        for index in range(d.cursor.nslots):
-            if d.frames.slot_state[index] == SLOT_FREE and not h264_output_pending(d, index):
-                slot = index
-                if slot != d.cursor.out_slot:
-                    break
-    else:
-        # the free slot idle the longest: other decoders may still be reading the recent ones
-        for index in range(d.cursor.nslots):
-            if d.frames.slot_state[index] == SLOT_FREE and not h264_output_pending(d, index):
-                if slot < 0 or d.frames.slot_last_read[index] < d.frames.slot_last_read[slot]:
-                    slot = index
+    for index in range(d.cursor.nslots):
+        if d.frames.slot_state[index] == SLOT_FREE and not h264_output_pending(d, index):
+            slot = index
+            if slot != d.cursor.out_slot:
+                break
     if slot < 0:
         return set_error(d, H264_ERR_BITSTREAM, "no free picture buffer")
     d.cursor.cur_slot = slot
@@ -237,23 +212,14 @@ def start_picture(d: H264Decoder, nal_type: int, ref_idc: int) -> int:
     d.cursor.cur_mmco5 = 0
     d.cursor.cur_has_p = 0
     d.cursor.cur_has_b = False
-    d.cursor.all_skip = True
+    d.cursor.skip_before_picture = d.cursor.st_skip
     d.cursor.common_skip_ref = -2
     d.cursor.mbs_done = 0
     d.cursor.slice_num = 0
     d.blocks.sl_disable = []
     d.blocks.sl_alpha = []
     d.blocks.sl_beta = []
-    d.cursor.deblocked_rows = 0
-    s: H264Sync | None = d.sync
-    if s is not None:
-        if d.cursor.header_only == 0:
-            s.acquire(slot, d.frames.slot_last_read[slot], d.frames.slot_serial[slot])
-        for index in range(d.cursor.nslots):
-            d.frames.ready[index] = 0
-    d.frames.slot_serial[slot] = d.cursor.serial
-    d.frames.slot_last_read[slot] = d.cursor.serial
-    total = 0 if d.cursor.header_only != 0 else d.cursor.mbw * d.cursor.mbh
+    total = d.cursor.mbw * d.cursor.mbh
     i = 0
     while i < total:
         d.blocks.mb_slice[i] = -1
@@ -265,11 +231,14 @@ def start_picture(d: H264Decoder, nal_type: int, ref_idc: int) -> int:
 
 def finish_picture(d: H264Decoder) -> int:
     """Last macroblock decoded: deblock, mark references (8.2.5), publish."""
-    if d.cursor.header_only == 0:
-        complete_rows(d, d.cursor.mbh)
+    # In an all-skip picture, each slice starts with a zero P_Skip predictor
+    # and propagates it through its remaining macroblocks. If every slice
+    # references the same picture, all boundaries then have strength zero.
+    if d.cursor.cur_has_b or d.cursor.common_skip_ref < 0 or d.cursor.st_skip - d.cursor.skip_before_picture != d.cursor.mbw * d.cursor.mbh:
+        deblock_picture(d)
     slot = d.cursor.cur_slot
     if d.cursor.cur_ref_idc != 0:
-        retain_colocated_identity(d)
+        retain_colocated_motion(d)
         result: int = mark_decoded_reference(d)
         if result < 0:
             return result
@@ -282,24 +251,6 @@ def finish_picture(d: H264Decoder) -> int:
     d.cursor.pic_active = 0
     d.cursor.cur_slot = -1
     return h264_publish_picture(d, slot, slice_type)
-
-def _mark_read(d: H264Decoder, refs: list[int], count: int) -> None:
-    for index in range(count):
-        slot: int = refs[index]
-        if slot >= 0:
-            d.frames.slot_last_read[slot] = d.cursor.serial
-
-
-def h264_end_access_unit(d: H264Decoder) -> int:
-    """After the last NAL unit of an access unit: a header-only decoder has no macroblock count, so
-    this is where its picture ends."""
-    if d.cursor.header_only == 0 or d.cursor.pic_active == 0:
-        return H264_OK
-    rc: int = finish_picture(d)
-    if rc < 0:
-        abandon_picture(d)
-    return rc
-
 
 def decode_slice(d: H264Decoder, nal_type: int, ref_idc: int) -> int:
     rc = parse_slice_header(d, nal_type, ref_idc)
@@ -345,7 +296,7 @@ def decode_slice(d: H264Decoder, nal_type: int, ref_idc: int) -> int:
         if ref_idc != 0:
             save_picture_marking(d)
     else:
-        if d.cursor.header_only == 0 and d.parameters.sh.first_mb != d.cursor.mbs_done:
+        if d.parameters.sh.first_mb != d.cursor.mbs_done:
             first = d.parameters.sh.first_mb
             done = d.cursor.mbs_done
             abandon_picture(d)
@@ -373,7 +324,6 @@ def decode_slice(d: H264Decoder, nal_type: int, ref_idc: int) -> int:
             d.cursor.common_skip_ref = skip_ref
         elif d.cursor.common_skip_ref != skip_ref:
             d.cursor.common_skip_ref = -1
-        _mark_read(d, d.frames.ref_list, d.parameters.sh.num_ref_idx_active)
     elif d.parameters.sh.slice_type == 1:
         d.cursor.cur_has_b = True
         d.frames.control.bidirectional.motion.resize(d.cursor.mbw * d.cursor.mbh * 16)
@@ -381,13 +331,7 @@ def decode_slice(d: H264Decoder, nal_type: int, ref_idc: int) -> int:
         if rc < 0:
             abandon_picture(d)
             return rc
-        _mark_read(d, d.frames.ref_list, d.parameters.sh.num_ref_idx_active)
-        _mark_read(d, d.frames.control.bidirectional.refs, d.parameters.sh.num_ref_idx_l1_active)
-        if d.cursor.header_only == 0:
-            prepare_b_prediction(d)
-    if d.cursor.header_only != 0:
-        d.cursor.slice_num = d.cursor.slice_num + 1
-        return H264_OK
+        prepare_b_prediction(d)
     prepare_scaling(d)
     rc = decode_slice_data(d)
     if rc < 0:
@@ -457,16 +401,12 @@ def h264_reset(d: H264Decoder):
     d.cursor.unsup = 0
     d.err_msg = ""
     h264_discard_output(d)
-    # Decoders sharing pictures choose slots from this history: after a reset they must agree on it,
-    # whatever each of them had seen before.
-    for slot in range(len(d.frames.slot_serial)):
-        d.frames.slot_serial[slot] = 0
-        d.frames.slot_last_read[slot] = 0
 
 
 def _release_bidirectional_frames(d: H264Decoder) -> None:
     b = d.frames.control.bidirectional
     b.motion = []
+    b.history.records = []
     b.history.identities = []
     b.history.original_refs = []
 
@@ -482,9 +422,6 @@ def h264_release_frames(d: H264Decoder) -> None:
     d.cursor.out_height = 0
     d.cursor.nslots = 0
     d.frames.frame_store = []
-    d.frames.scratch_store = []
-    d.cursor.col_base = 0
-    d.cursor.dpb_slots = 0
     d.cursor.pool_y = 0
     d.cursor.pool_u = 0
     d.cursor.pool_v = 0

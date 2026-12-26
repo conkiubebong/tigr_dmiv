@@ -50,15 +50,15 @@ def h264_ready_picture(d: H264Decoder) -> int:
         return H264_OK
     if d.cursor.pending_pictures > d.cursor.reorder_limit:
         return h264_flush_picture(d)
-    occupied = 0
+    free = False
     for slot in range(d.cursor.nslots):
         epoch = d.frames.control.pending[slot * _DISPLAY_STRIDE]
         if epoch != 0:
             if epoch < d.cursor.output_epoch:
                 return h264_flush_picture(d)
-        if epoch != 0 or d.frames.slot_state[slot] != SLOT_FREE:
-            occupied += 1
-    if occupied < d.cursor.dpb_slots:
+        elif d.frames.slot_state[slot] == SLOT_FREE:
+            free = True
+    if free:
         return H264_OK
     return h264_flush_picture(d)
 
