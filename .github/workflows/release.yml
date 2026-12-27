@@ -345,10 +345,10 @@ jobs:
           # Use matching, pinned FFmpeg and FFprobe for TS packet positions.
           media_tools="$RUNNER_TEMP/ffmpeg-gpl"
           mkdir -p "$media_tools"
-          media_asset="ffmpeg-n8.1.4-18-g22b33bc196-linux64-gpl-8.1.tar.xz"
+          media_asset="ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-8.1.tar.xz"
           curl --fail --location --retry 3 --output "$media_tools/$media_asset" \
-            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-12-12-49/$media_asset"
-          (cd "$media_tools" && printf '%s  %s\n' 8bc027d5bb5730fbf28848963c1f77eb86545184ae8f696d4ad08fef95490e75 "$media_asset" | sha256sum -c -)
+            "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/$media_asset"
+          (cd "$media_tools" && printf '%s  %s\n' 3bd3f0fbc19de29dc1ab395ca8539cd4f202d6a95be6a7ff7a8e2ddb966f92da "$media_asset" | sha256sum -c -)
           tar -xJf "$media_tools/$media_asset" --strip-components=1 -C "$media_tools"
           native_ffmpeg="$media_tools/bin/ffmpeg"
           ffprobe="$media_tools/bin/ffprobe"
