@@ -1,6 +1,6 @@
 {
   "name": "tigr_dmiv",
-  "description": "Adds native CABAC I/P decoding for progressive 8-bit H.264, including skip, motion partitions and weighted references. Includes the DMIV module and six native CLI bundles.",
+  "description": "Faster H.264 decoding using DaoMai's mem video kernels (SSE2 on x64, NEON on ARM64 and ARMv7) with unchanged output, plus shared decoding hooks. Some static B-frame still streams decode up to about 6% slower than v0.3.16. Requires DaoMai v0.2.52 or later. Includes the DMIV module and six native CLI bundles.",
   "summary": "Native Tigr toolkit for H.264, MS ADPCM, ALAC, WAVE, AIFF, Ogg Opus, image codecs, and MP4, Matroska and MPEG-TS workflows.",
   "domain": "video-audio",
   "use_when": "Probe, decode or transform local media with the DMIV library or CLI.",
@@ -15,7 +15,7 @@
     "matroska",
     "mpegts"
   ],
-  "latest": "v0.3.16",
+  "latest": "v0.3.17",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr-dmiv/releases/download/v0.1.0/tigr-dmiv-v0.1.0.zip",
@@ -123,6 +123,12 @@
       "url": "https://github.com/conkiubebong/tigr_dmiv/releases/download/v0.3.16/tigr_dmiv-v0.3.16.zip",
       "sha256": "da484e9f6e1e261133669946d8f1f05034ee756b6f8106dca46da5508e447de1",
       "date": "2026-12-24",
+      "dependencies": {}
+    },
+    "v0.3.17": {
+      "url": "https://github.com/conkiubebong/tigr_dmiv/releases/download/v0.3.17/tigr_dmiv-v0.3.17.zip",
+      "sha256": "114f72ce34be12f9f8af2216a6da1b9c46256ab4ebb41b7223c036405229167e",
+      "date": "2026-12-27",
       "dependencies": {}
     }
   },
