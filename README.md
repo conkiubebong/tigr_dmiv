@@ -39,8 +39,8 @@ from a terminal. Use `.\dmiv.exe --help` from PowerShell. See the
 
 ## Build and use
 
-The native build workflow verifies the released DaoMai v0.2.23 seed and
-self-hosts the pinned DaoMai revision with its matching runtime sources.
+The native build workflow builds with the released DaoMai v0.2.52 compiler.
+The H.264 decoder needs DaoMai v0.2.52 or later.
 Build from the checkout with the following commands.
 
 ```sh

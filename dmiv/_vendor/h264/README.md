@@ -4,13 +4,26 @@ The decoder is from [tigr_h264 ade04b4](https://github.com/conkiubebong/tigr_h26
 
 Performance update: `decode/inter_prediction.tg` (fused sliding-window luma interpolation) and `decode/deblock.tg` (P_Skip inner edges) carry the tigr_h264 performance commits ed397a4 and 6878c66. [tigr_h264 fdaedf6](https://github.com/conkiubebong/tigr_h264/commit/fdaedf651ef852d66f5164cbc081bf15dfaa3c10) raises the progressive decoder resource limits to support 4K and initializes frame storage in bulk.
 
-DMIV stores each 8-bit reference sample in one byte. The decoder owns a single
-allocation for the three plane pools and byte-sized interpolation scratch and
-rebuilds its plane addresses when the sequence changes. Residuals, signed
-intermediate filter values and motion vectors retain their integer precision.
-Deblocking checks only the outer edges of P_Skip macroblocks. It can skip an
-entire all-skip picture when its slices use one common reference picture.
+DMIV stores each 8-bit reference sample in one byte. One allocation holds the
+three plane pools and the co-located motion of every frame slot; interpolation
+scratch is private to the decoder. Both are rebuilt when the sequence changes.
+Residuals, signed intermediate filter values and motion vectors retain their
+integer precision.
 
+Luma and chroma interpolation, sample averaging, the 4x4 inverse transform and
+the deblocking filters use the compiler's `mem` video kernels. Deblocking runs
+one macroblock row behind reconstruction, so intra prediction of the next row
+still sees unfiltered samples. It checks only the outer edges of P_Skip
+macroblocks, and skips the leading rows of a picture that are all P_Skip when
+their slices use one common reference picture.
+
+Reconstruction can be shared by several decoders, one per process, through the
+hooks in `decode/sync.tg`. A header-only decoder (`cursor.header_only`) follows
+the reference buffer and output order without macroblock data; call
+`h264_end_access_unit` after each access unit. Decoders that reconstruct map the
+same picture pool and wait, row by row, for references that another decoder is
+still producing. `tests/h264_shared_decode.tg` shows the protocol. Transport,
+processes and scheduling belong to the application; this module has none.
 The progressive decoder retains short- and long-term references in the same
 pool of frame slots. It initializes and modifies reference lists per slice and applies
 adaptive marking after reconstruction. Marking supports IDR long-term

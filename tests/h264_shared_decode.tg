@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+"""The shared-decoding hooks: a header-only decoder owns the output order while two decoders take
+turns reconstructing into one picture pool. The pictures must equal those of a decoder working
+alone, and no decoder may read lines of a reference that were not published.
+
+Usage: h264_shared_decode.tg <directory of the generated vectors> | <stream.h264>..."""
+import fs
+import mem
+import sys
+from dmiv._vendor.h264.decode.decoder import h264_decode_nal, h264_end_access_unit, h264_init, h264_release_frames
+from dmiv._vendor.h264.decode.display_queue import h264_flush_picture, h264_ready_picture
+from dmiv._vendor.h264.decode.state import H264Decoder, H264_DRAIN, H264_PICTURE
+from dmiv._vendor.h264.decode.sync import H264Sync
+
+WORKERS: int = 2
+EXTRA_SLOTS: int = 4
+VECTORS: list[str] = ["weighted-multislice", "reference-mmco", "reorder-poc-cycle",
+                      "reorder-idr-drain", "b-explicit", "b-cabac-pcm-skip", "b-temporal-intra-colocated"]
+
+
+# words of the state all recorders share, as processes would share memory
+POOL: int = 0
+PUBLISHED: int = 1
+WAITED: int = 2
+SERIALS: int = 8
+LINES: int = 72
+STATE_WORDS: int = 136
+
+
+class Recorder(H264Sync):
+    state: int
+    owner: bool
+
+    def __init__(self, state: int, owner: bool) -> None:
+        self.state = state
+        self.owner = owner
+
+    def get(self, word: int) -> int:
+        return mem.read_i64(self.state + word * 8)
+
+    def put(self, word: int, value: int) -> None:
+        mem.write_i64(self.state + word * 8, value)
+
+    def pool(self, size: int) -> int:
+        # the owner allocates, the others find it; a new sequence replaces the pool once the owner
+        # has put out every picture of the old one
+        if self.owner:
+            if self.get(POOL) != 0:
+                mem.free(self.get(POOL))
+            self.put(POOL, mem.alloc(size))
+        assert self.get(POOL) != 0
+        return self.get(POOL)
+
+    def wait_lines(self, slot: int, serial: int, lines: int) -> int:
+        self.put(WAITED, self.get(WAITED) + 1)
+        assert self.get(SERIALS + slot) == serial and self.get(LINES + slot) >= lines
+        return self.get(LINES + slot)
+
+    def publish(self, slot: int, serial: int, lines: int) -> None:
+        assert self.get(SERIALS + slot) != serial or lines > self.get(LINES + slot)
+        self.put(SERIALS + slot, serial)
+        self.put(LINES + slot, lines)
+        self.put(PUBLISHED, self.get(PUBLISHED) + 1)
+
+def split(data: list[int], starts: list[int], ends: list[int]) -> None:
+    zeros = 0
+    start = -1
+    for at in range(len(data)):
+        value = data[at]
+        if value == 0:
+            zeros += 1
+            continue
+        if value == 1 and zeros >= 2:
+            if start >= 0:
+                starts.append(start)
+                ends.append(at - zeros)
+            start = at + 1
+        zeros = 0
+    starts.append(start)
+    ends.append(len(data) - zeros)
+
+
+def picture_sum(d: H264Decoder) -> int:
+    """Position-weighted sum of the cropped planes of the picture put out last."""
+    total = 0
+    count = 0
+    for plane in range(3):
+        half = 0 if plane == 0 else 1
+        stride = d.cursor.width if plane == 0 else d.cursor.cwidth
+        size = d.cursor.ysize if plane == 0 else d.cursor.csize
+        pool = d.cursor.pool_y if plane == 0 else (d.cursor.pool_u if plane == 1 else d.cursor.pool_v)
+        base = pool + d.cursor.out_slot * size + (d.cursor.out_crop_t >> half) * stride + (d.cursor.out_crop_l >> half)
+        for y in range((d.cursor.out_height + half) >> half):
+            for x in range((d.cursor.out_width + half) >> half):
+                count += 1
+                total += count * mem.read_u8(base + y * stride + x)
+    return total
+
+
+def feed(d: H264Decoder, data: list[int], start: int, end: int, out: list[int], keep: bool) -> None:
+    rc = h264_decode_nal(d, data, start, end)
+    if rc == H264_DRAIN:
+        while h264_flush_picture(d) == H264_PICTURE:
+            if keep:
+                out.append(picture_sum(d))
+        rc = h264_decode_nal(d, data, start, end)
+    assert rc >= 0
+    while rc == H264_PICTURE:
+        if keep:
+            out.append(picture_sum(d))
+        rc = h264_ready_picture(d)
+
+
+def decode_alone(data: list[int], starts: list[int], ends: list[int]) -> list[int]:
+    out: list[int] = []
+    d = H264Decoder()
+    h264_init(d)
+    for j in range(len(starts)):
+        feed(d, data, starts[j], ends[j], out, True)
+    while h264_flush_picture(d) == H264_PICTURE:
+        out.append(picture_sum(d))
+    h264_release_frames(d)
+    return out
+
+
+def unit_ends(data: list[int], starts: list[int], ends: list[int]) -> list[int]:
+    """For each access unit, the index one past its last NAL unit."""
+    out: list[int] = []
+    has_slice = False
+    for j in range(len(starts)):
+        kind = data[starts[j]] & 31
+        is_slice = kind == 1 or kind == 5
+        first = is_slice and (data[starts[j] + 1] & 128) != 0
+        if has_slice and (first or (kind >= 6 and kind <= 9)):
+            out.append(j)
+            has_slice = False
+        if is_slice:
+            has_slice = True
+    out.append(len(starts))
+    return out
+
+
+def check(path: str) -> None:
+    data: list[int] = fs.read_bytes(path)
+    starts: list[int] = []
+    ends: list[int] = []
+    split(data, starts, ends)
+    expected = decode_alone(data, starts, ends)
+
+    state = mem.alloc(STATE_WORDS * 8)
+    for word in range(STATE_WORDS):
+        mem.write_i64(state + word * 8, 0)
+    owner = H264Decoder()
+    h264_init(owner)
+    owner.cursor.header_only = 1
+    owner.cursor.extra_slots = EXTRA_SLOTS
+    owner.sync = Recorder(state, True)
+    workers: list[H264Decoder] = []
+    for index in range(WORKERS):
+        workers.append(H264Decoder())
+        h264_init(workers[index])
+        workers[index].cursor.extra_slots = EXTRA_SLOTS
+        workers[index].sync = Recorder(state, False)
+    out: list[int] = []
+    queued: list[int] = []
+    first = 0
+    unit = 0
+    boundaries = unit_ends(data, starts, ends)
+    for last in boundaries:
+        unit += 1
+        # the owner goes first: it creates the pool the workers map
+        owner.cursor.serial = unit
+        ready: list[int] = []
+        for j in range(first, last):
+            rc = h264_decode_nal(owner, data, starts[j], ends[j])
+            if rc == H264_DRAIN:
+                # every earlier unit is decoded, so these samples are complete
+                while h264_flush_picture(owner) == H264_PICTURE:
+                    out.append(picture_sum(owner))
+                rc = h264_decode_nal(owner, data, starts[j], ends[j])
+            assert rc >= 0
+            while rc == H264_PICTURE:
+                ready.append(owner.cursor.out_slot)
+                rc = h264_ready_picture(owner)
+        # a header-only picture ends here, so this may put pictures out too
+        rc = h264_end_access_unit(owner)
+        assert rc >= 0
+        while rc == H264_PICTURE:
+            ready.append(owner.cursor.out_slot)
+            rc = h264_ready_picture(owner)
+        for index in range(WORKERS):
+            workers[index].cursor.serial = unit
+            workers[index].cursor.header_only = 0 if unit % WORKERS == index else 1
+            for j in range(first, last):
+                feed(workers[index], data, starts[j], ends[j], queued, False)
+            rc = h264_end_access_unit(workers[index])
+            while rc == H264_PICTURE:
+                rc = h264_ready_picture(workers[index])
+            assert rc >= 0
+        for slot in ready:
+            owner.cursor.out_slot = slot
+            out.append(picture_sum(owner))
+        first = last
+    while h264_flush_picture(owner) == H264_PICTURE:
+        out.append(picture_sum(owner))
+
+    assert len(out) == len(expected) and len(out) > 0
+    for i in range(len(out)):
+        assert out[i] == expected[i]
+    published = mem.read_i64(state + PUBLISHED * 8)
+    assert published > 0
+    print(path + ": " + str(len(out)) + " pictures, " + str(published) + " rows published, " +
+          str(mem.read_i64(state + WAITED * 8)) + " waits")
+    h264_release_frames(owner)
+    for index in range(WORKERS):
+        h264_release_frames(workers[index])
+    mem.free(mem.read_i64(state + POOL * 8))
+    mem.free(state)
+
+def main() -> None:
+    args: list[str] = sys.argv
+    assert len(args) > 1
+    for i in range(1, len(args)):
+        if args[i].endswith(".h264"):
+            check(args[i])
+        else:
+            for name in VECTORS:
+                check(args[i] + "/" + name + ".h264")
+    print("PASS shared H.264 decoding hooks")
+
+
+main()
